@@ -1,0 +1,248 @@
+---
+title: "When an API Becomes the Bottleneck: Investigating a Production Outage on AWS"
+summary: "A production incident investigation into unexpected external API traffic, rising database pressure, Lambda performance, and the recovery of an AWS-backed application."
+publishedAt: "2026-11-28"
+---
+
+# When an API Becomes the Bottleneck: Investigating a Production Outage on AWS
+
+A production application can become unavailable even when its individual infrastructure components appear to be functioning.
+
+Recently, I investigated a production incident where users experienced blank screens, API failures, and HTTP 504 Gateway Timeout responses. Response times increased significantly, and parts of the application became difficult to access.
+
+The investigation revealed an unexpected traffic pattern originating from an external client integration. By correlating application logs with AWS Lambda and Amazon RDS metrics, we were able to identify the source of the increased workload, address it, and restore normal application behaviour.
+
+This is a walkthrough of the investigation, the signals that mattered, and the lessons learned.
+
+## 1. Understanding the symptoms
+
+The incident presented itself through several symptoms:
+
+- Blank screens and incomplete application loads.
+- API requests failing intermittently.
+- HTTP 504 Gateway Timeout responses.
+- Increased API response times.
+- Degraded overall application availability.
+
+Rather than immediately changing infrastructure or increasing resource limits, the first step was to understand what was happening at the application and infrastructure levels.
+
+The key questions were:
+
+1. Which API endpoints were experiencing unusual activity?
+2. Was the increased workload coming from a particular client?
+3. Was the application compute layer or database becoming the bottleneck?
+4. Could the infrastructure metrics explain the user-facing symptoms?
+
+## 2. Investigating application logs with CloudWatch
+
+I started with AWS CloudWatch Logs Insights to investigate application logs.
+
+The initial search focused on a specific source IP address and the affected API endpoint.
+
+The query used to investigate the traffic pattern was:
+
+```sql
+fields @timestamp, @message
+| filter @message like /REDACTED_SOURCE_IP/
+| filter @message like /vsa-summary/
+| sort @timestamp desc
+| limit 100
+```
+
+The source IP should be replaced with a sanitized value before publishing any real production logs.
+
+The investigation revealed approximately **161,014 matching log events over a period of around 20 hours**.
+
+This was a significant observation.
+
+The events were associated with the same external client integration, indicating that the increased workload was not simply distributed application traffic.
+
+It also highlighted an important operational gap: the team consuming the integration was not aware of the volume of activity being generated.
+
+### What this told us
+
+- A particular external integration was associated with a substantial volume of application log events.
+- The affected API endpoint was being invoked repeatedly.
+- The volume and pattern of activity warranted investigation against infrastructure metrics.
+
+One important distinction: these were matching log events. They should not automatically be described as an exact number of HTTP requests unless the logging implementation confirms one corresponding event per request.
+
+## 3. Correlating application logs with AWS infrastructure metrics
+
+Application logs helped identify where the unusual activity was originating.
+
+The next step was to understand its infrastructure impact.
+
+I correlated the application logs with Amazon RDS and AWS Lambda monitoring metrics.
+
+### Amazon RDS: Database pressure
+
+The RDS metrics showed several concerning indicators:
+
+- CPU utilization reached approximately **94%**.
+- Database connections increased from a typical range of around **2–4 to approximately 70**.
+- Database workload increased significantly.
+- The CPU credit balance was also observed falling rapidly.
+
+The increase in database connections and CPU utilization suggested that the database was under substantially more pressure than usual.
+
+This was particularly relevant because the affected endpoint performed database-intensive operations.
+
+### AWS Lambda: Increased execution workload
+
+The Lambda metrics provided another important piece of the picture.
+
+We observed:
+
+- Increased Lambda concurrency.
+- Increased execution duration.
+- More workload reaching the database through the application execution layer.
+
+These observations were consistent with the application handling a much higher volume of work.
+
+The relationship between the components could be understood as follows:
+
+1. Repeated external requests reached the API.
+2. The API invoked the Lambda execution layer.
+3. The endpoint performed database-intensive operations.
+4. Database connections and workload increased.
+5. Higher resource utilization and execution duration contributed to degraded API responsiveness.
+
+The combination of application logs, Lambda metrics, and RDS metrics gave us a much clearer understanding of the incident than any single metric could have provided.
+
+## 4. Understanding the bottleneck
+
+The investigation pointed towards an unusual traffic pattern associated with one external client integration.
+
+The important finding was not simply that the database was experiencing high CPU utilization.
+
+It was that the increased application workload could be traced back to a specific integration and an endpoint performing database-intensive operations.
+
+This distinction matters.
+
+Increasing database capacity might temporarily improve performance, but it would not necessarily address the underlying source of excessive workload.
+
+Before making infrastructure-wide changes, we needed to address the source of the unusual activity.
+
+## 5. Resolving the incident
+
+After identifying the external client responsible for the traffic pattern, we removed the client by marking it as deleted.
+
+This stopped the associated activity from continuing through the application.
+
+Following the change, we observed recovery across the affected components:
+
+- The excessive request activity subsided.
+- Database connections and workload decreased.
+- RDS CPU utilization improved.
+- API response times recovered.
+- Application availability returned to normal.
+
+The incident was resolved without requiring a database migration or an application-wide infrastructure change.
+
+The most important part of the resolution was identifying the source of the workload before attempting to scale the infrastructure.
+
+## 6. What could prevent this from happening again?
+
+Although the immediate incident was resolved, it highlighted several opportunities to improve the system.
+
+These are preventive recommendations rather than changes claimed to have been implemented as part of the incident resolution.
+
+### 1. Per-client rate limiting
+
+External integrations should have appropriate request limits.
+
+Rate limits can help prevent an individual client from generating excessive traffic and affecting other application users.
+
+Limits should be designed around legitimate usage patterns rather than applied arbitrarily.
+
+### 2. Consumer-level monitoring
+
+Monitoring only aggregate API traffic can hide problems caused by individual integrations.
+
+Tracking activity by client or integration would make it easier to identify unusual usage patterns.
+
+Useful metrics include:
+
+- Requests per client.
+- Requests per endpoint.
+- Error rate per client.
+- Average and percentile response times.
+- Database workload associated with individual integrations, where measurable.
+
+### 3. Database query optimization
+
+Endpoints that perform database-intensive operations should be reviewed for:
+
+- Query efficiency.
+- Appropriate indexing.
+- Unnecessary repeated queries.
+- Connection management.
+- Opportunities for caching.
+
+Reducing the cost of each request can improve the system's ability to handle unexpected traffic.
+
+### 4. Caching where appropriate
+
+If an endpoint repeatedly serves data that does not change frequently, caching may reduce unnecessary database operations.
+
+The caching strategy should account for data freshness, invalidation, and access-control requirements.
+
+### 5. Resilient retry behaviour
+
+Retries can make an existing traffic problem worse when clients retry failed requests aggressively.
+
+External integrations should use:
+
+- Exponential backoff.
+- Randomized jitter.
+- Maximum retry limits.
+- Appropriate timeout settings.
+
+This helps prevent retry storms during periods of degraded availability.
+
+### 6. Cross-layer observability
+
+Application logs, Lambda metrics, and RDS metrics should be considered together.
+
+A useful monitoring setup should make it possible to correlate:
+
+- Which client generated the traffic.
+- Which endpoint received it.
+- How much compute capacity was consumed.
+- How database workload changed.
+- How API latency and errors were affected.
+
+This can significantly reduce the time required to identify the source of production incidents.
+
+## 7. Key takeaways
+
+This incident reinforced a few important engineering lessons.
+
+**High infrastructure utilization is often a symptom, not the root cause.**
+
+A database running at high CPU utilization does not automatically mean the database needs to be scaled. The source and nature of the workload need to be understood first.
+
+**Application-level visibility matters.**
+
+Aggregate traffic metrics are useful, but understanding which integration is generating traffic can make the difference between a lengthy investigation and a targeted resolution.
+
+**Infrastructure metrics become more valuable when correlated.**
+
+CloudWatch application logs, Lambda execution metrics, and RDS performance metrics each tell part of the story. Together, they provide a much clearer picture of what is happening in production.
+
+**Fixing the source of excessive workload can be more effective than scaling infrastructure.**
+
+In this case, identifying and removing the problematic external client activity allowed the application to recover without an infrastructure-wide change.
+
+## Conclusion
+
+Production incident investigation is rarely about looking at one error or one dashboard.
+
+It involves connecting observations across application behaviour, external integrations, compute resources, and database performance.
+
+In this incident, CloudWatch Logs Insights helped identify an unusual traffic pattern, while Lambda and RDS metrics helped explain its impact.
+
+The experience reinforced the importance of per-client visibility, workload-aware monitoring, and investigating the source of a problem before changing infrastructure.
+
+Sometimes, the most effective production fix is not adding more capacity. It is understanding what is consuming the capacity in the first place.
